@@ -8,9 +8,12 @@ jobs:
         with: { distribution: temurin, java-version: '17' }
       - uses: gradle/actions/setup-gradle@v4
         with: { gradle-version: '8.7' }
+      - uses: actions/cache@v4
+        with: { path: key.jks, key: app-key-v1 }
       - name: Create Android project
         run: |
           mkdir -p app/src/main/java/com/yared/video app/src/main/res/drawable
+          [ -f key.jks ] || keytool -genkeypair -keystore key.jks -storepass android -keypass android -alias k -keyalg RSA -keysize 2048 -validity 10000 -dname CN=Yared
           cat > settings.gradle <<'X'
           pluginManagement { repositories { google(); mavenCentral(); gradlePluginPortal() } }
           dependencyResolutionManagement { repositories { google(); mavenCentral() } }
@@ -21,7 +24,8 @@ jobs:
           android {
             namespace 'com.yared.video'
             compileSdk 34
-            defaultConfig { applicationId 'com.yared.video'; minSdk 21; targetSdk 33; versionCode 2; versionName '2.0' }
+            signingConfigs { debug { storeFile file('../key.jks'); storePassword 'android'; keyAlias 'k'; keyPassword 'android' } }
+            defaultConfig { applicationId 'com.yared.video'; minSdk 21; targetSdk 33; versionCode 3; versionName '3.0' }
           }
           X
           cat > app/src/main/res/drawable/icon.xml <<'X'
@@ -52,6 +56,7 @@ jobs:
           import android.content.pm.PackageManager;
           import android.database.Cursor;
           import android.graphics.*;
+          import android.graphics.drawable.*;
           import android.media.MediaPlayer;
           import android.net.Uri;
           import android.os.*;
@@ -68,6 +73,10 @@ jobs:
             private final ArrayList<String> allNames = new ArrayList<String>();
             private boolean likedTab, dragging; private SeekBar bar; private TextView time, tabLiked, tabYou, stats, nameView;
             private LinearLayout profile; private ImageView pfp; private final Handler handler = new Handler();
+            private ImageView navHome, navMe; private TextView title, bio, vids, likes, views, gridAll, gridLove; private GridView grid; private boolean gridLiked;
+            private final ArrayList<Long> shown = new ArrayList<Long>();
+            private final android.util.LruCache<Long, Bitmap> cache = new android.util.LruCache<Long, Bitmap>(60);
+            private final java.util.concurrent.ExecutorService pool = java.util.concurrent.Executors.newFixedThreadPool(2);
             private int pos; private float downX, downY; private boolean busy, prepared, userPaused;
             private MediaPlayer player; private Surface surface; private SharedPreferences prefs;
             private FrameLayout root, page; private TextureView view;
@@ -77,7 +86,7 @@ jobs:
               super.onCreate(b);
               getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
               prefs = getSharedPreferences("likes", 0);
-              root = new FrameLayout(this); root.setBackgroundColor(Color.BLACK);
+              root = new FrameLayout(this); root.setBackgroundColor(bg());
               page = new FrameLayout(this); view = new TextureView(this); view.setSurfaceTextureListener(this);
               page.addView(view, new FrameLayout.LayoutParams(-1, -1, Gravity.CENTER));
               root.addView(page, new FrameLayout.LayoutParams(-1, -1));
@@ -99,22 +108,24 @@ jobs:
                 startActivity(Intent.createChooser(i, "አጋራ"));
               }});
               root.setOnTouchListener(new View.OnTouchListener() { public boolean onTouch(View v, MotionEvent e) { return touch(e); } });
-              LinearLayout outer = new LinearLayout(this); outer.setOrientation(LinearLayout.VERTICAL); outer.setBackgroundColor(Color.BLACK);
+              LinearLayout outer = new LinearLayout(this); outer.setOrientation(LinearLayout.VERTICAL); outer.setBackgroundColor(bg());
               FrameLayout content = new FrameLayout(this); content.addView(root, new FrameLayout.LayoutParams(-1, -1));
               addProfile(content);
               outer.addView(content, new LinearLayout.LayoutParams(-1, 0, 1));
               LinearLayout nav = new LinearLayout(this);
-              TextView home = text("⌂  Home", 17), me = text("●  Profile", 17);
-              nav.addView(home, new LinearLayout.LayoutParams(0, dp(54), 1)); nav.addView(me, new LinearLayout.LayoutParams(0, dp(54), 1));
-              home.setOnClickListener(new View.OnClickListener() { public void onClick(View v) { showProfile(false); } });
-              me.setOnClickListener(new View.OnClickListener() { public void onClick(View v) { showProfile(true); } });
+              navHome = new ImageView(this); navMe = new ImageView(this);
+              for (ImageView v : new ImageView[]{navHome, navMe}) { v.setScaleType(ImageView.ScaleType.CENTER_INSIDE); v.setPadding(0, dp(11), 0, dp(11)); nav.addView(v, new LinearLayout.LayoutParams(0, dp(52), 1)); }
+              navHome.setOnClickListener(new View.OnClickListener() { public void onClick(View v) { showProfile(false); } });
+              navMe.setOnClickListener(new View.OnClickListener() { public void onClick(View v) { showProfile(true); } });
+              drawNav(false);
               outer.addView(nav);
               setContentView(outer);
+              if (prefs.getBoolean("openProfile", false)) { prefs.edit().remove("openProfile").apply(); showProfile(true); }
               if (allowed()) load(); else ask();
             }
             private TextView label(int size, int gravity, int bottom) {
-              TextView t = new TextView(this); t.setTextSize(size); t.setTextColor(Color.WHITE);
-              t.setShadowLayer(6, 0, 2, Color.BLACK); t.setPadding(32, 16, 32, 16);
+              TextView t = new TextView(this); t.setTextSize(size); t.setTextColor(fg());
+              t.setShadowLayer(6, 0, 2, bg()); t.setPadding(32, 16, 32, 16);
               FrameLayout.LayoutParams p = new FrameLayout.LayoutParams(-2, -2, gravity);
               p.bottomMargin = (int) (bottom * getResources().getDisplayMetrics().density);
               root.addView(t, p); return t;
@@ -140,16 +151,17 @@ jobs:
             private Uri uri() { return ContentUris.withAppendedId(MediaStore.Video.Media.EXTERNAL_CONTENT_URI, ids.get(pos)); }
             private void show() {
               info.setText((pos + 1) + " / " + ids.size() + "\n" + names.get(pos));
-              like.setTextColor(prefs.getBoolean("like_" + ids.get(pos), false) ? Color.rgb(254, 44, 85) : Color.WHITE);
+              like.setTextColor(prefs.getBoolean("like_" + ids.get(pos), false) ? Color.rgb(254, 44, 85) : fg());
             }
             private void release() { if (player != null) { player.release(); player = null; } prepared = false; }
             private void play() {
               release();
               if (ids.isEmpty()) {
-                view.setAlpha(0); info.setText(""); time.setText(""); bar.setProgress(0); like.setTextColor(Color.WHITE);
+                view.setAlpha(0); info.setText(""); time.setText(""); bar.setProgress(0); like.setTextColor(fg());
                 msg.setText(likedTab ? "ገና የወደድከው ቪድዮ የለም" : "ቪድዮ አልተገኘም"); return;
               }
               if (surface == null) return;
+              prefs.edit().putInt("seen", prefs.getInt("seen", 0) + 1).apply();
               show(); userPaused = false; view.setAlpha(0); msg.setText("");
               player = new MediaPlayer();
               try {
@@ -203,21 +215,22 @@ jobs:
             @Override protected void onResume() { super.onResume(); if (player != null && prepared && !userPaused && profile.getVisibility() != View.VISIBLE) player.start(); }
             private int dp(int v) { return (int) (v * getResources().getDisplayMetrics().density); }
             private TextView text(String s, int size) {
-              TextView t = new TextView(this); t.setText(s); t.setTextSize(size); t.setTextColor(Color.WHITE);
+              TextView t = new TextView(this); t.setText(s); t.setTextSize(size); t.setTextColor(fg());
               t.setGravity(Gravity.CENTER); t.setPadding(dp(14), dp(8), dp(14), dp(8)); return t;
             }
             private void setFeed(boolean liked) {
               likedTab = liked; ids.clear(); names.clear(); pos = 0;
               for (int i = 0; i < allIds.size(); i++)
                 if (!liked || prefs.getBoolean("like_" + allIds.get(i), false)) { ids.add(allIds.get(i)); names.add(allNames.get(i)); }
-              tabLiked.setTextColor(liked ? Color.WHITE : Color.GRAY); tabYou.setTextColor(liked ? Color.GRAY : Color.WHITE);
+              tabLiked.setTextColor(liked ? fg() : Color.GRAY); tabYou.setTextColor(liked ? Color.GRAY : fg());
               tabLiked.setTypeface(null, liked ? Typeface.BOLD : Typeface.NORMAL); tabYou.setTypeface(null, liked ? Typeface.NORMAL : Typeface.BOLD);
               msg.setText(""); play();
+              if (profile.getVisibility() == View.VISIBLE) refreshProfile();
             }
             private void addTabs() {
               LinearLayout tabs = new LinearLayout(this);
               tabLiked = text("Liked", 19); tabYou = text("For you", 19);
-              tabLiked.setShadowLayer(6, 0, 2, Color.BLACK); tabYou.setShadowLayer(6, 0, 2, Color.BLACK);
+              tabLiked.setShadowLayer(6, 0, 2, bg()); tabYou.setShadowLayer(6, 0, 2, bg());
               tabs.addView(tabLiked); tabs.addView(tabYou);
               FrameLayout.LayoutParams p = new FrameLayout.LayoutParams(-2, -2, Gravity.TOP | Gravity.CENTER_HORIZONTAL);
               p.topMargin = dp(20); root.addView(tabs, p);
@@ -226,8 +239,12 @@ jobs:
             }
             private String clock(int ms) { int s = ms / 1000; return (s / 60) + ":" + (s % 60 < 10 ? "0" : "") + (s % 60); }
             private void addTimeline() {
-              bar = new SeekBar(this); bar.setPadding(dp(16), dp(12), dp(16), dp(12));
-              root.addView(bar, new FrameLayout.LayoutParams(-1, -2, Gravity.BOTTOM));
+              bar = new SeekBar(this); bar.setPadding(dp(12), dp(13), dp(12), dp(13));
+              LayerDrawable track = new LayerDrawable(new Drawable[]{ box(Color.argb(90, 128, 128, 128), 2), new ClipDrawable(box(fg(), 2), Gravity.LEFT, ClipDrawable.HORIZONTAL) });
+              track.setId(0, android.R.id.background); track.setId(1, android.R.id.progress);
+              bar.setProgressDrawable(track); bar.setSplitTrack(false);
+              GradientDrawable knob = box(fg(), 6); knob.setSize(dp(10), dp(10)); bar.setThumb(knob); bar.setThumbOffset(dp(5));
+              root.addView(bar, new FrameLayout.LayoutParams(-1, dp(29), Gravity.BOTTOM));
               time = label(12, Gravity.BOTTOM | Gravity.RIGHT, 24);
               bar.setOnSeekBarChangeListener(new SeekBar.OnSeekBarChangeListener() {
                 public void onProgressChanged(SeekBar s, int p, boolean user) {
@@ -244,55 +261,142 @@ jobs:
                 handler.postDelayed(this, 250);
               } });
             }
-            private void addProfile(FrameLayout content) {
-              profile = new LinearLayout(this); profile.setOrientation(LinearLayout.VERTICAL);
-              profile.setGravity(Gravity.CENTER_HORIZONTAL); profile.setBackgroundColor(Color.BLACK);
-              profile.setClickable(true); profile.setVisibility(View.GONE); profile.setPadding(0, dp(48), 0, 0);
-              pfp = new ImageView(this); profile.addView(pfp, new LinearLayout.LayoutParams(dp(130), dp(130)));
-              nameView = text("", 24); profile.addView(nameView);
-              stats = text("", 16); profile.addView(stats);
-              TextView photo = text("📷 ፎቶ ቀይር", 17), rename = text("✎ ስም ቀይር", 17), mine = text("♥ የወደድኳቸውን አጫውት", 17);
-              profile.addView(photo); profile.addView(rename); profile.addView(mine);
-              View.OnClickListener pick = new View.OnClickListener() { public void onClick(View v) {
-                startActivityForResult(Intent.createChooser(new Intent(Intent.ACTION_GET_CONTENT).setType("image/*"), "ፎቶ ምረጥ"), 2);
-              } };
-              pfp.setOnClickListener(pick); photo.setOnClickListener(pick);
-              rename.setOnClickListener(new View.OnClickListener() { public void onClick(View v) {
-                final EditText in = new EditText(MainActivity.this); in.setText(nameView.getText());
-                new AlertDialog.Builder(MainActivity.this).setTitle("ስም").setView(in)
-                  .setPositiveButton("አስቀምጥ", new DialogInterface.OnClickListener() { public void onClick(DialogInterface d, int w) {
-                    prefs.edit().putString("name", in.getText().toString()).apply(); refreshProfile();
-                  } }).setNegativeButton("ተው", null).show();
-              } });
-              mine.setOnClickListener(new View.OnClickListener() { public void onClick(View v) { setFeed(true); showProfile(false); } });
-              content.addView(profile, new FrameLayout.LayoutParams(-1, -1));
+            private int fg() { return prefs.getBoolean("light", false) ? Color.rgb(20, 20, 20) : Color.WHITE; }
+            private int bg() { return prefs.getBoolean("light", false) ? Color.WHITE : Color.BLACK; }
+            private GradientDrawable box(int color, int radius) { GradientDrawable g = new GradientDrawable(); g.setColor(color); g.setCornerRadius(dp(radius)); return g; }
+            private void drawNav(boolean onProfile) {
+              Bitmap b = Bitmap.createBitmap(96, 96, Bitmap.Config.ARGB_8888); Canvas c = new Canvas(b);
+              Paint p = new Paint(Paint.ANTI_ALIAS_FLAG); p.setColor(fg()); p.setStrokeWidth(7); p.setStrokeJoin(Paint.Join.ROUND);
+              p.setStyle(onProfile ? Paint.Style.STROKE : Paint.Style.FILL_AND_STROKE);
+              Path h = new Path(); h.moveTo(12, 44); h.lineTo(48, 12); h.lineTo(84, 44); h.lineTo(84, 86); h.lineTo(60, 86); h.lineTo(60, 62);
+              h.lineTo(36, 62); h.lineTo(36, 86); h.lineTo(12, 86); h.close(); c.drawPath(h, p);
+              navHome.setImageBitmap(b);
+              Bitmap a = Bitmap.createScaledBitmap(avatar(onProfile ? fg() : bg()), 96, 96, true); navMe.setImageBitmap(a);
             }
-            private void refreshProfile() {
-              nameView.setText(prefs.getString("name", "ያሬድ"));
-              int n = 0;
-              for (Long id : allIds) if (prefs.getBoolean("like_" + id, false)) n++;
-              stats.setText(allIds.size() + " ቪድዮ   •   " + n + " Liked");
+            private Bitmap avatar(int ring) {
               Bitmap src = BitmapFactory.decodeFile(new File(getFilesDir(), "pfp.png").getPath());
-              Bitmap out = Bitmap.createBitmap(400, 400, Bitmap.Config.ARGB_8888);
-              Canvas c = new Canvas(out); Paint p = new Paint(Paint.ANTI_ALIAS_FLAG); p.setColor(Color.rgb(254, 44, 85));
-              c.drawCircle(200, 200, 200, p);
+              Bitmap out = Bitmap.createBitmap(300, 300, Bitmap.Config.ARGB_8888);
+              Canvas c = new Canvas(out); Paint p = new Paint(Paint.ANTI_ALIAS_FLAG); p.setColor(ring); c.drawCircle(150, 150, 150, p);
+              p.setColor(Color.GRAY); c.drawCircle(150, 150, 132, p);
               if (src != null) {
                 BitmapShader sh = new BitmapShader(src, Shader.TileMode.CLAMP, Shader.TileMode.CLAMP);
-                float k = 400f / Math.min(src.getWidth(), src.getHeight());
-                Matrix m = new Matrix(); m.setScale(k, k); m.postTranslate((400 - src.getWidth() * k) / 2, (400 - src.getHeight() * k) / 2);
-                sh.setLocalMatrix(m); p.setShader(sh); c.drawCircle(200, 200, 192, p);
+                float k = 300f / Math.min(src.getWidth(), src.getHeight());
+                Matrix m = new Matrix(); m.setScale(k, k); m.postTranslate((300 - src.getWidth() * k) / 2, (300 - src.getHeight() * k) / 2);
+                sh.setLocalMatrix(m); p.setShader(sh); c.drawCircle(150, 150, 132, p);
               } else {
-                p.setColor(Color.WHITE); c.drawCircle(200, 160, 70, p); c.drawArc(new RectF(70, 240, 330, 460), 180, 180, true, p);
+                p.setColor(Color.WHITE); c.drawCircle(150, 120, 52, p); c.drawArc(new RectF(60, 185, 240, 340), 180, 180, true, p);
               }
-              pfp.setImageBitmap(out);
+              return out;
+            }
+            private TextView pill(String s) {
+              TextView t = text(s, 15); t.setBackground(box(Color.argb(60, 128, 128, 128), 8)); t.setTypeface(null, Typeface.BOLD); return t;
+            }
+            private LinearLayout.LayoutParams cell() { LinearLayout.LayoutParams p = new LinearLayout.LayoutParams(0, -2, 1); p.setMargins(dp(4), 0, dp(4), 0); return p; }
+            private void addProfile(FrameLayout content) {
+              profile = new LinearLayout(this); profile.setOrientation(LinearLayout.VERTICAL); profile.setBackgroundColor(bg());
+              profile.setClickable(true); profile.setVisibility(View.GONE); profile.setPadding(0, dp(28), 0, 0);
+              LinearLayout top = new LinearLayout(this);
+              title = text("", 22); title.setTypeface(null, Typeface.BOLD); title.setGravity(Gravity.LEFT | Gravity.CENTER_VERTICAL);
+              top.addView(title, new LinearLayout.LayoutParams(0, -2, 1));
+              TextView mode = text(prefs.getBoolean("light", false) ? "☾" : "☀", 26); top.addView(mode);
+              mode.setOnClickListener(new View.OnClickListener() { public void onClick(View v) {
+                prefs.edit().putBoolean("light", !prefs.getBoolean("light", false)).putBoolean("openProfile", true).apply(); recreate();
+              } });
+              profile.addView(top);
+              LinearLayout head = new LinearLayout(this); head.setGravity(Gravity.CENTER_VERTICAL); head.setPadding(dp(14), dp(6), dp(8), 0);
+              pfp = new ImageView(this); head.addView(pfp, new LinearLayout.LayoutParams(dp(90), dp(90)));
+              pfp.setOnClickListener(new View.OnClickListener() { public void onClick(View v) { pickPhoto(); } });
+              vids = text("", 16); likes = text("", 16); views = text("", 16);
+              head.addView(vids, cell()); head.addView(likes, cell()); head.addView(views, cell());
+              profile.addView(head);
+              nameView = text("", 16); nameView.setTypeface(null, Typeface.BOLD); nameView.setGravity(Gravity.LEFT);
+              bio = text("", 14); bio.setGravity(Gravity.LEFT);
+              profile.addView(nameView); profile.addView(bio);
+              LinearLayout actions = new LinearLayout(this); actions.setPadding(dp(10), 0, dp(10), 0);
+              TextView edit = pill("Edit profile"), send = pill("Share profile");
+              actions.addView(edit, cell()); actions.addView(send, cell()); profile.addView(actions);
+              edit.setOnClickListener(new View.OnClickListener() { public void onClick(View v) { editProfile(); } });
+              send.setOnClickListener(new View.OnClickListener() { public void onClick(View v) {
+                String s = nameView.getText() + "\n" + bio.getText() + "\n" + allIds.size() + " ቪድዮ";
+                startActivity(Intent.createChooser(new Intent(Intent.ACTION_SEND).setType("text/plain").putExtra(Intent.EXTRA_TEXT, s), "አጋራ"));
+              } });
+              LinearLayout tabs = new LinearLayout(this); gridAll = text("▦", 24); gridLove = text("♥", 24);
+              tabs.addView(gridAll, cell()); tabs.addView(gridLove, cell()); profile.addView(tabs);
+              gridAll.setOnClickListener(new View.OnClickListener() { public void onClick(View v) { gridLiked = false; fillGrid(); } });
+              gridLove.setOnClickListener(new View.OnClickListener() { public void onClick(View v) { gridLiked = true; fillGrid(); } });
+              grid = new GridView(this); grid.setNumColumns(3); grid.setHorizontalSpacing(dp(2)); grid.setVerticalSpacing(dp(2));
+              grid.setAdapter(adapter);
+              grid.setOnItemClickListener(new AdapterView.OnItemClickListener() { public void onItemClick(AdapterView<?> a, View v, int i, long n) {
+                Long id = shown.get(i); setFeed(gridLiked); pos = Math.max(0, ids.indexOf(id)); showProfile(false); play();
+              } });
+              grid.setOnItemLongClickListener(new AdapterView.OnItemLongClickListener() { public boolean onItemLongClick(AdapterView<?> a, View v, int i, long n) {
+                String k = "like_" + shown.get(i); boolean on = !prefs.getBoolean(k, false); prefs.edit().putBoolean(k, on).apply();
+                Toast.makeText(MainActivity.this, on ? "♥ Liked" : "Unliked", Toast.LENGTH_SHORT).show(); refreshProfile(); return true;
+              } });
+              profile.addView(grid, new LinearLayout.LayoutParams(-1, 0, 1));
+              content.addView(profile, new FrameLayout.LayoutParams(-1, -1));
+            }
+            private final BaseAdapter adapter = new BaseAdapter() {
+              public int getCount() { return shown.size(); }
+              public Object getItem(int i) { return shown.get(i); }
+              public long getItemId(int i) { return shown.get(i); }
+              public View getView(int i, View old, ViewGroup parent) {
+                final ImageView v = old != null ? (ImageView) old : new ImageView(MainActivity.this);
+                v.setLayoutParams(new AbsListView.LayoutParams(-1, getResources().getDisplayMetrics().widthPixels * 4 / 9));
+                v.setScaleType(ImageView.ScaleType.CENTER_CROP); v.setBackgroundColor(Color.DKGRAY);
+                final Long id = shown.get(i); v.setTag(id); v.setImageBitmap(cache.get(id));
+                if (cache.get(id) == null) pool.execute(new Runnable() { public void run() {
+                  final Bitmap t = thumb(id);
+                  if (t == null) return;
+                  cache.put(id, t);
+                  runOnUiThread(new Runnable() { public void run() { if (id.equals(v.getTag())) v.setImageBitmap(t); } });
+                } });
+                return v;
+              }
+            };
+            private Bitmap thumb(long id) {
+              try {
+                if (Build.VERSION.SDK_INT >= 29) return getContentResolver().loadThumbnail(
+                    ContentUris.withAppendedId(MediaStore.Video.Media.EXTERNAL_CONTENT_URI, id), new android.util.Size(320, 320), null);
+                return MediaStore.Video.Thumbnails.getThumbnail(getContentResolver(), id, MediaStore.Video.Thumbnails.MINI_KIND, null);
+              } catch (Exception e) { return null; }
+            }
+            private void fillGrid() {
+              shown.clear();
+              for (Long id : allIds) if (!gridLiked || prefs.getBoolean("like_" + id, false)) shown.add(id);
+              gridAll.setAlpha(gridLiked ? 0.4f : 1f); gridLove.setAlpha(gridLiked ? 1f : 0.4f);
+              adapter.notifyDataSetChanged();
+            }
+            private void pickPhoto() {
+              startActivityForResult(Intent.createChooser(new Intent(Intent.ACTION_GET_CONTENT).setType("image/*"), "ፎቶ ምረጥ"), 2);
+            }
+            private void editProfile() {
+              LinearLayout l = new LinearLayout(this); l.setOrientation(LinearLayout.VERTICAL);
+              final EditText n = new EditText(this), b = new EditText(this);
+              n.setHint("ስም"); n.setText(nameView.getText()); b.setHint("Bio"); b.setText(bio.getText()); l.addView(n); l.addView(b);
+              new AlertDialog.Builder(this).setTitle("Edit profile").setView(l)
+                .setPositiveButton("አስቀምጥ", new DialogInterface.OnClickListener() { public void onClick(DialogInterface d, int w) {
+                  prefs.edit().putString("name", n.getText().toString()).putString("bio", b.getText().toString()).apply(); refreshProfile();
+                } })
+                .setNeutralButton("ፎቶ ቀይር", new DialogInterface.OnClickListener() { public void onClick(DialogInterface d, int w) { pickPhoto(); } })
+                .setNegativeButton("ተው", null).show();
+            }
+            private void refreshProfile() {
+              String name = prefs.getString("name", "ያሬድ");
+              title.setText(name); nameView.setText(name); bio.setText(prefs.getString("bio", ""));
+              int n = 0;
+              for (Long id : allIds) if (prefs.getBoolean("like_" + id, false)) n++;
+              vids.setText(allIds.size() + "\nቪድዮ"); likes.setText(n + "\nLiked"); views.setText(prefs.getInt("seen", 0) + "\nየታዩ");
+              pfp.setImageBitmap(avatar(Color.rgb(225, 48, 108)));
+              drawNav(true); fillGrid();
             }
             private void showProfile(boolean on) {
               profile.setVisibility(on ? View.VISIBLE : View.GONE);
               if (on) { refreshProfile(); if (player != null && prepared) player.pause(); }
-              else if (player != null && prepared && !userPaused) player.start();
+              else { drawNav(false); if (player != null && prepared && !userPaused) player.start(); }
             }
             @Override public void onBackPressed() { if (profile.getVisibility() == View.VISIBLE) showProfile(false); else super.onBackPressed(); }
-            @Override protected void onDestroy() { handler.removeCallbacksAndMessages(null); release(); super.onDestroy(); }
+            @Override protected void onDestroy() { handler.removeCallbacksAndMessages(null); pool.shutdownNow(); release(); super.onDestroy(); }
             @Override protected void onActivityResult(int req, int res, Intent data) {
               if (req != 2 || res != RESULT_OK || data == null || data.getData() == null) return;
               try {
