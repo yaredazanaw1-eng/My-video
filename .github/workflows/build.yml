@@ -25,7 +25,7 @@ jobs:
             namespace 'com.yared.video'
             compileSdk 34
             signingConfigs { debug { storeFile file('../key.jks'); storePassword 'android'; keyAlias 'k'; keyPassword 'android' } }
-            defaultConfig { applicationId 'com.yared.video'; minSdk 21; targetSdk 33; versionCode 3; versionName '3.0' }
+            defaultConfig { applicationId 'com.yared.video'; minSdk 21; targetSdk 33; versionCode 4; versionName '4.0' }
           }
           X
           cat > app/src/main/res/drawable/icon.xml <<'X'
@@ -71,6 +71,7 @@ jobs:
             private final ArrayList<String> names = new ArrayList<String>();
             private final ArrayList<Long> allIds = new ArrayList<Long>();
             private final ArrayList<String> allNames = new ArrayList<String>();
+            private FrameLayout splash; private boolean closing;
             private boolean likedTab, dragging; private SeekBar bar; private TextView time, tabLiked, tabYou, stats, nameView;
             private LinearLayout profile; private ImageView pfp; private final Handler handler = new Handler();
             private ImageView navHome, navMe; private TextView title, bio, vids, likes, views, gridAll, gridLove; private GridView grid; private boolean gridLiked;
@@ -119,7 +120,9 @@ jobs:
               navMe.setOnClickListener(new View.OnClickListener() { public void onClick(View v) { showProfile(true); } });
               drawNav(false);
               outer.addView(nav);
-              setContentView(outer);
+              FrameLayout screen = new FrameLayout(this); screen.addView(outer, new FrameLayout.LayoutParams(-1, -1));
+              if (!prefs.getBoolean("openProfile", false)) addSplash(screen);
+              setContentView(screen);
               if (prefs.getBoolean("openProfile", false)) { prefs.edit().remove("openProfile").apply(); showProfile(true); }
               if (allowed()) load(); else ask();
             }
@@ -170,7 +173,7 @@ jobs:
                   public void onVideoSizeChanged(MediaPlayer m, int w, int h) { fit(w, h); } });
                 player.setOnPreparedListener(new MediaPlayer.OnPreparedListener() {
                   public void onPrepared(MediaPlayer m) {
-                    prepared = true; bar.setMax(m.getDuration()); if (profile.getVisibility() != View.VISIBLE) m.start();
+                    prepared = true; bar.setMax(m.getDuration()); if (profile.getVisibility() != View.VISIBLE && splash == null) m.start();
                     view.postDelayed(new Runnable() { public void run() { view.setAlpha(1); } }, 200);
                   } });
                 player.setOnErrorListener(new MediaPlayer.OnErrorListener() {
@@ -212,7 +215,7 @@ jobs:
               }});
             }
             @Override protected void onPause() { super.onPause(); if (player != null && prepared) player.pause(); }
-            @Override protected void onResume() { super.onResume(); if (player != null && prepared && !userPaused && profile.getVisibility() != View.VISIBLE) player.start(); }
+            @Override protected void onResume() { super.onResume(); if (player != null && prepared && !userPaused && splash == null && profile.getVisibility() != View.VISIBLE) player.start(); }
             private int dp(int v) { return (int) (v * getResources().getDisplayMetrics().density); }
             private TextView text(String s, int size) {
               TextView t = new TextView(this); t.setText(s); t.setTextSize(size); t.setTextColor(fg());
@@ -394,6 +397,81 @@ jobs:
               profile.setVisibility(on ? View.VISIBLE : View.GONE);
               if (on) { refreshProfile(); if (player != null && prepared) player.pause(); }
               else { drawNav(false); if (player != null && prepared && !userPaused) player.start(); }
+            }
+            private void addSplash(final FrameLayout screen) {
+              splash = new FrameLayout(this); splash.setClickable(true);
+              splash.setBackground(new GradientDrawable(GradientDrawable.Orientation.TOP_BOTTOM, new int[]{Color.rgb(98, 104, 118), Color.rgb(16, 17, 22)}));
+              final LinearLayout col = new LinearLayout(this); col.setOrientation(LinearLayout.VERTICAL); col.setGravity(Gravity.CENTER);
+              final ImageView guard = new ImageView(this); guard.setImageBitmap(bodyguard()); guard.setAdjustViewBounds(true);
+              col.addView(guard, new LinearLayout.LayoutParams(-1, 0, 1));
+              String[] words = {"ያሬድ", "እንኳን በደህና መጣህ", "ቪድዮዎችህ ተዘጋጅተውለሀል"};
+              int[] size = {46, 30, 27};
+              final TextView[] lines = new TextView[3];
+              int start = 800;
+              for (int i = 0; i < 3; i++) {
+                TextView t = new TextView(this); t.setTextSize(size[i]); t.setTypeface(null, Typeface.BOLD); t.setGravity(Gravity.CENTER);
+                t.setTextColor(i == 0 ? Color.rgb(255, 210, 63) : Color.WHITE); t.setShadowLayer(8, 0, 4, Color.BLACK);
+                t.setPadding(dp(10), dp(4), dp(10), dp(4)); col.addView(t); lines[i] = t;
+                t.setTranslationX(i % 2 == 0 ? -dp(120) : dp(120)); t.setAlpha(0);
+                t.animate().translationX(0).alpha(1).setStartDelay(start).setDuration(500);
+                type(t, words[i], start);
+                start += words[i].length() * 60 + 200;
+              }
+              col.setPadding(0, dp(30), 0, dp(60));
+              splash.addView(col, new FrameLayout.LayoutParams(-1, -1));
+              screen.addView(splash, new FrameLayout.LayoutParams(-1, -1));
+              guard.setTranslationY(dp(500)); guard.setScaleX(0.6f); guard.setScaleY(0.6f);
+              guard.animate().translationY(0).scaleX(1).scaleY(1).setDuration(900).setInterpolator(new android.view.animation.OvershootInterpolator());
+              final Runnable out = new Runnable() { public void run() {
+                if (closing || splash == null) return;
+                closing = true;
+                guard.animate().translationY(dp(600)).scaleX(1.3f).scaleY(1.3f).setStartDelay(0).setDuration(600);
+                for (int i = 0; i < 3; i++) lines[i].animate().translationX(i % 2 == 0 ? dp(500) : -dp(500)).alpha(0).setStartDelay(i * 90).setDuration(400);
+                splash.animate().alpha(0).setStartDelay(550).setDuration(350).withEndAction(new Runnable() { public void run() {
+                  screen.removeView(splash); splash = null;
+                  if (player != null && prepared && !userPaused) player.start();
+                } });
+              } };
+              splash.setOnClickListener(new View.OnClickListener() { public void onClick(View v) { out.run(); } });
+              handler.postDelayed(out, start + 1800);
+            }
+            private void type(final TextView t, final String s, int delay) {
+              final android.text.SpannableString text = new android.text.SpannableString(s);
+              final android.text.style.ForegroundColorSpan hide = new android.text.style.ForegroundColorSpan(Color.TRANSPARENT);
+              text.setSpan(hide, 0, s.length(), 0); t.setText(text);
+              for (int i = 1; i <= s.length(); i++) {
+                final int n = i;
+                handler.postDelayed(new Runnable() { public void run() {
+                  text.setSpan(hide, n, s.length(), 0); t.setText(text);
+                } }, delay + i * 60);
+              }
+            }
+            private Bitmap bodyguard() {
+              Bitmap b = Bitmap.createBitmap(600, 700, Bitmap.Config.ARGB_8888); Canvas c = new Canvas(b);
+              Paint p = new Paint(Paint.ANTI_ALIAS_FLAG);
+              p.setColor(Color.argb(60, 254, 44, 85)); c.drawCircle(300, 300, 290, p);
+              int suit = Color.rgb(12, 12, 15), skin = Color.rgb(122, 74, 43), edge = Color.rgb(48, 50, 60);
+              p.setColor(suit); c.drawRoundRect(new RectF(35, 265, 175, 650), 65, 65, p); c.drawRoundRect(new RectF(425, 265, 565, 650), 65, 65, p);
+              poly(c, p, suit, 90, 290, 220, 230, 380, 230, 510, 290, 455, 700, 145, 700);
+              poly(c, p, Color.WHITE, 248, 232, 352, 232, 300, 420);
+              poly(c, p, Color.BLACK, 286, 250, 314, 250, 326, 390, 300, 425, 274, 390);
+              poly(c, p, edge, 232, 232, 254, 232, 300, 420, 240, 340);
+              poly(c, p, edge, 368, 232, 346, 232, 300, 420, 360, 340);
+              p.setColor(skin); c.drawRect(252, 185, 348, 250, p);
+              c.drawCircle(215, 130, 18, p); c.drawCircle(385, 130, 18, p);
+              c.drawRoundRect(new RectF(218, 40, 382, 225), 70, 70, p);
+              p.setColor(Color.rgb(20, 14, 10)); c.drawArc(new RectF(218, 38, 382, 160), 180, 180, true, p);
+              p.setColor(Color.BLACK); c.drawRoundRect(new RectF(232, 112, 292, 142), 12, 12, p); c.drawRoundRect(new RectF(308, 112, 368, 142), 12, 12, p);
+              c.drawRect(290, 118, 310, 124, p);
+              p.setColor(Color.rgb(70, 30, 20)); c.drawRoundRect(new RectF(270, 180, 330, 190), 5, 5, p);
+              p.setColor(Color.LTGRAY); p.setStrokeWidth(4); c.drawLine(386, 135, 372, 245, p); c.drawCircle(386, 135, 7, p);
+              p.setColor(skin); c.drawRoundRect(new RectF(245, 570, 355, 640), 32, 32, p);
+              return b;
+            }
+            private void poly(Canvas c, Paint p, int color, float... v) {
+              Path path = new Path(); path.moveTo(v[0], v[1]);
+              for (int i = 2; i < v.length; i += 2) path.lineTo(v[i], v[i + 1]);
+              path.close(); p.setColor(color); c.drawPath(path, p);
             }
             @Override public void onBackPressed() { if (profile.getVisibility() == View.VISIBLE) showProfile(false); else super.onBackPressed(); }
             @Override protected void onDestroy() { handler.removeCallbacksAndMessages(null); pool.shutdownNow(); release(); super.onDestroy(); }
