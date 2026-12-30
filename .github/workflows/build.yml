@@ -1,0 +1,196 @@
+name: Build APK
+on: [push, workflow_dispatch]
+jobs:
+  apk:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/setup-java@v4
+        with: { distribution: temurin, java-version: '17' }
+      - uses: gradle/actions/setup-gradle@v4
+        with: { gradle-version: '8.7' }
+      - name: Create Android project
+        run: |
+          mkdir -p app/src/main/java/com/yared/video app/src/main/res/drawable
+          cat > settings.gradle <<'X'
+          pluginManagement { repositories { google(); mavenCentral(); gradlePluginPortal() } }
+          dependencyResolutionManagement { repositories { google(); mavenCentral() } }
+          include ':app'
+          X
+          cat > app/build.gradle <<'X'
+          plugins { id 'com.android.application' version '8.5.2' }
+          android {
+            namespace 'com.yared.video'
+            compileSdk 34
+            defaultConfig { applicationId 'com.yared.video'; minSdk 21; targetSdk 33; versionCode 1; versionName '1.0' }
+          }
+          X
+          cat > app/src/main/res/drawable/icon.xml <<'X'
+          <layer-list xmlns:android="http://schemas.android.com/apk/res/android">
+            <item><shape android:shape="oval"><solid android:color="#FE2C55"/><size android:width="96dp" android:height="96dp"/></shape></item>
+            <item android:top="30dp" android:bottom="30dp" android:left="30dp" android:right="30dp"><shape><solid android:color="#FFFFFF"/><corners android:radius="8dp"/></shape></item>
+          </layer-list>
+          X
+          cat > app/src/main/AndroidManifest.xml <<'X'
+          <manifest xmlns:android="http://schemas.android.com/apk/res/android">
+            <uses-permission android:name="android.permission.READ_EXTERNAL_STORAGE" android:maxSdkVersion="32"/>
+            <uses-permission android:name="android.permission.READ_MEDIA_VIDEO"/>
+            <application android:label="የኔ ቪድዮ" android:icon="@drawable/icon">
+              <activity android:name=".MainActivity" android:exported="true" android:screenOrientation="portrait"
+                  android:theme="@android:style/Theme.NoTitleBar.Fullscreen">
+                <intent-filter>
+                  <action android:name="android.intent.action.MAIN"/>
+                  <category android:name="android.intent.category.LAUNCHER"/>
+                </intent-filter>
+              </activity>
+            </application>
+          </manifest>
+          X
+          cat > app/src/main/java/com/yared/video/MainActivity.java <<'X'
+          package com.yared.video;
+          import android.app.Activity;
+          import android.content.*;
+          import android.content.pm.PackageManager;
+          import android.database.Cursor;
+          import android.graphics.Color;
+          import android.graphics.SurfaceTexture;
+          import android.media.MediaPlayer;
+          import android.net.Uri;
+          import android.os.*;
+          import android.provider.MediaStore;
+          import android.view.*;
+          import android.widget.*;
+          import java.util.ArrayList;
+
+          public class MainActivity extends Activity implements TextureView.SurfaceTextureListener {
+            private final ArrayList<Long> ids = new ArrayList<Long>();
+            private final ArrayList<String> names = new ArrayList<String>();
+            private int pos; private float downX, downY; private boolean busy, prepared, userPaused;
+            private MediaPlayer player; private Surface surface; private SharedPreferences prefs;
+            private FrameLayout root, page; private TextureView view;
+            private TextView info, like, share, msg;
+
+            @Override protected void onCreate(Bundle b) {
+              super.onCreate(b);
+              getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
+              prefs = getSharedPreferences("likes", 0);
+              root = new FrameLayout(this); root.setBackgroundColor(Color.BLACK);
+              page = new FrameLayout(this); view = new TextureView(this); view.setSurfaceTextureListener(this);
+              page.addView(view, new FrameLayout.LayoutParams(-1, -1, Gravity.CENTER));
+              root.addView(page, new FrameLayout.LayoutParams(-1, -1));
+              info = label(15, Gravity.BOTTOM | Gravity.LEFT, 40);
+              like = label(44, Gravity.BOTTOM | Gravity.RIGHT, 180);
+              share = label(44, Gravity.BOTTOM | Gravity.RIGHT, 90);
+              msg = label(20, Gravity.CENTER, 0);
+              like.setText("♥"); share.setText("➦");
+              like.setOnClickListener(new View.OnClickListener() { public void onClick(View v) {
+                if (ids.isEmpty()) return;
+                String k = "like_" + ids.get(pos);
+                prefs.edit().putBoolean(k, !prefs.getBoolean(k, false)).apply(); show();
+              }});
+              share.setOnClickListener(new View.OnClickListener() { public void onClick(View v) {
+                if (ids.isEmpty()) return;
+                Intent i = new Intent(Intent.ACTION_SEND).setType("video/*").putExtra(Intent.EXTRA_STREAM, uri());
+                i.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION);
+                startActivity(Intent.createChooser(i, "አጋራ"));
+              }});
+              root.setOnTouchListener(new View.OnTouchListener() { public boolean onTouch(View v, MotionEvent e) { return touch(e); } });
+              setContentView(root);
+              if (allowed()) load(); else ask();
+            }
+            private TextView label(int size, int gravity, int bottom) {
+              TextView t = new TextView(this); t.setTextSize(size); t.setTextColor(Color.WHITE);
+              t.setShadowLayer(6, 0, 2, Color.BLACK); t.setPadding(32, 16, 32, 16);
+              FrameLayout.LayoutParams p = new FrameLayout.LayoutParams(-2, -2, gravity);
+              p.bottomMargin = (int) (bottom * getResources().getDisplayMetrics().density);
+              root.addView(t, p); return t;
+            }
+            private String perm() {
+              return Build.VERSION.SDK_INT >= 33 ? "android.permission.READ_MEDIA_VIDEO" : "android.permission.READ_EXTERNAL_STORAGE";
+            }
+            private boolean allowed() {
+              return Build.VERSION.SDK_INT < 23 || checkSelfPermission(perm()) == PackageManager.PERMISSION_GRANTED;
+            }
+            private void ask() { if (Build.VERSION.SDK_INT >= 23) requestPermissions(new String[]{perm()}, 1); }
+            @Override public void onRequestPermissionsResult(int code, String[] p, int[] r) {
+              if (allowed()) load(); else msg.setText("ፍቃድ ያስፈልጋል። ለመፍቀድ ንካ");
+            }
+            private void load() {
+              ids.clear(); names.clear(); pos = 0;
+              Cursor c = getContentResolver().query(MediaStore.Video.Media.EXTERNAL_CONTENT_URI,
+                  new String[]{MediaStore.Video.Media._ID, MediaStore.Video.Media.DISPLAY_NAME},
+                  null, null, MediaStore.Video.Media.DATE_ADDED + " DESC");
+              if (c != null) { while (c.moveToNext()) { ids.add(c.getLong(0)); names.add(c.getString(1)); } c.close(); }
+              msg.setText(ids.isEmpty() ? "ቪድዮ አልተገኘም" : "");
+              play();
+            }
+            private Uri uri() { return ContentUris.withAppendedId(MediaStore.Video.Media.EXTERNAL_CONTENT_URI, ids.get(pos)); }
+            private void show() {
+              info.setText((pos + 1) + " / " + ids.size() + "\n" + names.get(pos));
+              like.setTextColor(prefs.getBoolean("like_" + ids.get(pos), false) ? Color.rgb(254, 44, 85) : Color.WHITE);
+            }
+            private void release() { if (player != null) { player.release(); player = null; } prepared = false; }
+            private void play() {
+              release();
+              if (surface == null || ids.isEmpty()) return;
+              show(); userPaused = false; view.setAlpha(0); msg.setText("");
+              player = new MediaPlayer();
+              try {
+                player.setDataSource(this, uri()); player.setSurface(surface); player.setLooping(true);
+                player.setOnVideoSizeChangedListener(new MediaPlayer.OnVideoSizeChangedListener() {
+                  public void onVideoSizeChanged(MediaPlayer m, int w, int h) { fit(w, h); } });
+                player.setOnPreparedListener(new MediaPlayer.OnPreparedListener() {
+                  public void onPrepared(MediaPlayer m) {
+                    prepared = true; m.start();
+                    view.postDelayed(new Runnable() { public void run() { view.setAlpha(1); } }, 200);
+                  } });
+                player.setOnErrorListener(new MediaPlayer.OnErrorListener() {
+                  public boolean onError(MediaPlayer m, int a, int b) { msg.setText("ይህ ቪድዮ አይከፈትም"); return true; } });
+                player.prepareAsync();
+              } catch (Exception e) { msg.setText("ይህ ቪድዮ አይከፈትም"); }
+            }
+            private void fit(int w, int h) {
+              if (w <= 0 || h <= 0) return;
+              float s = Math.min(root.getWidth() / (float) w, root.getHeight() / (float) h);
+              view.setLayoutParams(new FrameLayout.LayoutParams((int) (w * s), (int) (h * s), Gravity.CENTER));
+            }
+            private boolean touch(MotionEvent e) {
+              if (busy) return true;
+              float dx = e.getX() - downX, dy = e.getY() - downY;
+              int a = e.getActionMasked();
+              if (a == MotionEvent.ACTION_DOWN) { downX = e.getX(); downY = e.getY(); }
+              else if (a == MotionEvent.ACTION_MOVE) page.setTranslationY(dy);
+              else if (a == MotionEvent.ACTION_UP && Math.abs(dy) > root.getHeight() / 9 && ids.size() > 1) go(dy < 0 ? 1 : -1);
+              else {
+                page.animate().translationY(0).setDuration(150);
+                if (a == MotionEvent.ACTION_UP && Math.abs(dx) < 30 && Math.abs(dy) < 30) tap();
+              }
+              return true;
+            }
+            private void tap() {
+              if (!allowed()) { ask(); return; }
+              if (player == null || !prepared) return;
+              userPaused = !userPaused;
+              if (userPaused) { player.pause(); msg.setText("▶"); } else { player.start(); msg.setText(""); }
+            }
+            private void go(final int d) {
+              busy = true;
+              final int h = root.getHeight();
+              page.animate().translationY(-d * h).setDuration(160).withEndAction(new Runnable() { public void run() {
+                pos = (pos + d + ids.size()) % ids.size(); play();
+                page.setTranslationY(d * h);
+                page.animate().translationY(0).setDuration(160).withEndAction(new Runnable() { public void run() { busy = false; } });
+              }});
+            }
+            @Override protected void onPause() { super.onPause(); if (player != null && prepared) player.pause(); }
+            @Override protected void onResume() { super.onResume(); if (player != null && prepared && !userPaused) player.start(); }
+            public void onSurfaceTextureAvailable(SurfaceTexture s, int w, int h) { surface = new Surface(s); play(); }
+            public boolean onSurfaceTextureDestroyed(SurfaceTexture s) { release(); surface = null; return true; }
+            public void onSurfaceTextureSizeChanged(SurfaceTexture s, int w, int h) {}
+            public void onSurfaceTextureUpdated(SurfaceTexture s) {}
+          }
+          X
+      - run: gradle assembleDebug --no-daemon
+      - uses: actions/upload-artifact@v4
+        with:
+          name: my-video-apk
+          path: app/build/outputs/apk/debug/app-debug.apk
